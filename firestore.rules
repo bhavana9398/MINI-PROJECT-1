@@ -1,0 +1,181 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures
+// for the WarrantyGuard app (Firebase Project ID: warrantygaurd):
+//
+// Collection: users
+// Document ID: {userId} (must match request.auth.uid)
+// Note: Optional profile document created on sign-up.
+// Fields:
+//   - displayName: string (required, 1..100 chars)
+//   - email: string (required, valid email format, <= 320 chars)
+//   - createdAt: string (required, immutable after creation, 1..64 chars)
+//   - updatedAt: string (required, 1..64 chars)
+//
+// Collection: users/{userId}/warranties
+// Document ID: {warrantyId} (1..128 chars)
+// Fields:
+//   - id: string (required, immutable after creation, must match {warrantyId}, 1..128 chars)
+//   - userId: string (required, immutable after creation, must match request.auth.uid and {userId})
+//   - productName: string (required, 1..120 chars)
+//   - purchaseDate: string (required, YYYY-MM-DD format)
+//   - warrantyMonths: int (required, 1..240)
+//   - notes: string (optional or empty string, <= 400 chars)
+//   - photoDataUrl: string (optional or empty string, <= 800000 chars)
+//   - createdAt: string (required, immutable after creation, 1..64 chars)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource (for user-scoped document paths)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify userId field matches the authenticated user on create
+    function uidUnchanged() {
+      return !('userId' in request.resource.data) ||
+        request.resource.data.userId == request.auth.uid;
+    }
+
+    // Ensure userId field is not modified on update
+    function uidNotModified() {
+      return !('userId' in request.resource.data) ||
+        request.resource.data.userId == resource.data.userId;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string length
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate optional string (if present, must be string and within length)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 320 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate YYYY-MM-DD calendar date format
+    function isValidYmdDate(dateStr) {
+      return dateStr is string &&
+        dateStr.matches("^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$");
+    }
+
+    // Validate that immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in both create and update)
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(['displayName', 'email', 'createdAt', 'updatedAt']) &&
+        hasRequiredFields(['displayName', 'email', 'createdAt', 'updatedAt']) &&
+        validStringLength('displayName', 1, 100) &&
+        isValidEmail(data.email) &&
+        validStringLength('createdAt', 1, 64) &&
+        validStringLength('updatedAt', 1, 64);
+    }
+
+    function isValidWarranty(data, userId, warrantyId) {
+      return hasOnlyAllowedFields([
+          'id',
+          'userId',
+          'productName',
+          'purchaseDate',
+          'warrantyMonths',
+          'notes',
+          'photoDataUrl',
+          'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'id',
+          'userId',
+          'productName',
+          'purchaseDate',
+          'warrantyMonths',
+          'createdAt'
+        ]) &&
+        validStringLength('id', 1, 128) &&
+        data.id == warrantyId &&
+        data.userId is string &&
+        data.userId == request.auth.uid &&
+        data.userId == userId &&
+        validStringLength('productName', 1, 120) &&
+        isValidYmdDate(data.purchaseDate) &&
+        data.warrantyMonths is int &&
+        data.warrantyMonths >= 1 &&
+        data.warrantyMonths <= 240 &&
+        isValidOptionalString('notes', 0, 400) &&
+        isValidOptionalString('photoDataUrl', 0, 800000) &&
+        validStringLength('createdAt', 1, 64);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // User profile document: strictly scoped to the authenticated owner
+    match /users/{userId} {
+      allow read, delete: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+
+      // User's private warranty records: strictly scoped to the authenticated owner
+      match /warranties/{warrantyId} {
+        allow read, delete: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          isValidWarranty(request.resource.data, userId, warrantyId) &&
+          uidUnchanged();
+        allow update: if isOwner(userId) &&
+          isValidWarranty(request.resource.data, userId, warrantyId) &&
+          uidNotModified() &&
+          areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']);
+      }
+    }
+  }
+}
